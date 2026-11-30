@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.5](https://github.com/jnslmk/baumarkt-mcp/compare/v0.1.4...v0.1.5) (2026-11-30)
+
+
+### Bug Fixes
+
+* **browser:** never reuse a wedged context or leak a pool slot on cancel ([1936bc9](https://github.com/jnslmk/baumarkt-mcp/commit/1936bc93fda93bf39451f4a4dbd200ca89afcd11))
+
 ## [0.1.4](https://github.com/jnslmk/baumarkt-mcp/compare/v0.1.3...v0.1.4) (2026-11-30)
 
 
