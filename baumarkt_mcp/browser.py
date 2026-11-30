@@ -113,12 +113,25 @@ _POOL_WAIT_TIMEOUT_S = 120
 _CLEANUP_TIMEOUT_S = 10.0
 
 
-async def _close_quietly(closable: Page | BrowserContext, what: str) -> None:
-    """Close a page or context, giving up after ``_CLEANUP_TIMEOUT_S``."""
+async def _close_quietly(closable: Page | BrowserContext, what: str) -> bool:
+    """Close a page or context, giving up after ``_CLEANUP_TIMEOUT_S``.
+
+    Returns False when the close failed or timed out — for a page that means
+    its renderer is likely wedged, and the owning context must not be reused.
+    """
     try:
         await asyncio.wait_for(closable.close(), timeout=_CLEANUP_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - cleanup must never raise
         log.warning("closing %s failed or timed out: %r", what, exc)
+        return False
+    return True
+
+
+# Contexts holding a page that would not close. A call can finish normally and
+# still leave one behind (its page close timed out in fetch_page's cleanup), so
+# the pool checks this set instead of trusting a clean return: such a context is
+# discarded, never handed to the next caller.
+_WEDGED: set[BrowserContext] = set()
 
 # --------------------------------------------------------------------------- #
 # pacing + backoff — applied at the navigation boundary (see fetch_page)
@@ -483,7 +496,8 @@ async def fetch_page(
             await clear_challenge(page)
         return await parse(page, response)
     finally:
-        await _close_quietly(page, "page")
+        if not await _close_quietly(page, "page"):
+            _WEDGED.add(ctx)
 
 
 # --------------------------------------------------------------------------- #
@@ -523,6 +537,7 @@ class BrowserManager:
         self._condition = asyncio.Condition()
         self._pool: list[BrowserContext] = []
         self._in_use: set[BrowserContext] = set()
+        self._closing: set[asyncio.Task[bool]] = set()
 
     async def start(self) -> None:
         self._playwright = await async_playwright().start()
@@ -611,8 +626,14 @@ class BrowserManager:
             raise RuntimeError("Browser manager is not running")
         while True:
             async with self._condition:
-                if self._pool:
+                while self._pool:
                     ctx = self._pool.pop()
+                    if ctx in _WEDGED:
+                        # Its page close timed out after it was released:
+                        # drop it rather than hand a wedged renderer out.
+                        _WEDGED.discard(ctx)
+                        self._close_in_background(ctx)
+                        continue
                     self._in_use.add(ctx)
                     return ctx
                 if len(self._in_use) < self._max_concurrent:
@@ -642,21 +663,45 @@ class BrowserManager:
         runs, so a slow or failed cleanup can never leak the slot out of the
         pool — see the module docstring for the outage this avoids.
         """
-        async with self._condition:
-            if context not in self._in_use:
-                return
-            self._in_use.discard(context)
-            self._pool.append(context)
-            # Snapshot the pages BEFORE waking waiters: a waiter that pops
-            # this context can open a new page immediately, and the cleanup
-            # below must only close pages that existed at release time.
-            pages = list(context.pages)
-            self._condition.notify_all()
+        # Bookkeeping happens synchronously, before the first await: a
+        # cancellation (the server's per-retailer deadline, or a client
+        # cancel) landing while this waits for the condition's lock must not
+        # leave the context counted in `_in_use` forever — two such leaks and
+        # every browser call fails with PoolExhausted.
+        if context not in self._in_use:
+            return
+        self._in_use.discard(context)
+        # Snapshot the pages BEFORE waking waiters: a waiter that pops
+        # this context can open a new page immediately, and the cleanup
+        # below must only close pages that existed at release time.
+        pages = list(context.pages)
+        self._pool.append(context)
+        await self._wake_waiters()
         # Best-effort cleanup outside the lock: close any pages left open so
         # the next borrower starts from a blank tab. Cookies are kept
         # deliberately — see module docstring on reusing cleared-wall state.
+        # A page that will not close marks the context wedged; get_context
+        # then discards it instead of handing it out.
         for page in pages:
-            await _close_quietly(page, "page")
+            if not await _close_quietly(page, "page"):
+                _WEDGED.add(context)
+
+    def _close_in_background(self, context: BrowserContext) -> None:
+        """Close a dropped context without making the borrower wait for it."""
+        task = asyncio.get_running_loop().create_task(
+            _close_quietly(context, "context")
+        )
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+
+    async def _wake_waiters(self) -> None:
+        """Notify waiters; shielded so a cancellation cannot skip the wake-up."""
+
+        async def notify() -> None:
+            async with self._condition:
+                self._condition.notify_all()
+
+        await asyncio.shield(notify())
 
     @asynccontextmanager
     async def context(self) -> AsyncIterator[BrowserContext]:
@@ -674,16 +719,18 @@ class BrowserManager:
             poisoned = True
             raise
         finally:
-            if poisoned:
+            if poisoned or ctx in _WEDGED:
                 await self.discard_context(ctx)
             else:
                 await self.release_context(ctx)
 
     async def discard_context(self, context: BrowserContext) -> None:
         """Remove `context` from the pool for good and close it (bounded)."""
-        async with self._condition:
-            self._in_use.discard(context)
-            if context in self._pool:
-                self._pool.remove(context)
-            self._condition.notify_all()
+        # Synchronous bookkeeping first, for the same reason as in
+        # release_context: a cancellation must not leak the slot.
+        self._in_use.discard(context)
+        if context in self._pool:
+            self._pool.remove(context)
+        _WEDGED.discard(context)
+        await self._wake_waiters()
         await _close_quietly(context, "context")

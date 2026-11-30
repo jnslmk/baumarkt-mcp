@@ -74,6 +74,53 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(ctx, manager._in_use)
         ctx.close.assert_awaited_once()
 
+    async def test_cancel_while_waiting_for_the_pool_lock_frees_the_slot(self) -> None:
+        manager = browser.BrowserManager(max_concurrent=1)
+        manager._browser = MagicMock()
+        ctx = MagicMock(pages=[], close=AsyncMock())
+        manager._new_context = AsyncMock(return_value=ctx)
+        borrowed = await manager.get_context()
+
+        await manager._condition.acquire()  # another task holds the pool lock
+        try:
+            task = asyncio.create_task(manager.release_context(borrowed))
+            await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        finally:
+            manager._condition.release()
+        self.assertNotIn(ctx, manager._in_use)
+        self.assertIn(ctx, manager._pool)
+
+    async def test_context_whose_page_will_not_close_is_not_reused(self) -> None:
+        async def never() -> None:
+            await asyncio.Event().wait()
+
+        manager = browser.BrowserManager(max_concurrent=1)
+        manager._browser = MagicMock()
+        wedged = MagicMock(close=AsyncMock())
+        wedged.new_page = AsyncMock(return_value=MagicMock(close=never, goto=AsyncMock()))
+        wedged.pages = []
+        fresh = MagicMock(pages=[], close=AsyncMock())
+        manager._new_context = AsyncMock(side_effect=[wedged, fresh])
+
+        async def parse(_page, _response):
+            return "ok"
+
+        with (
+            patch.object(browser, "_CLEANUP_TIMEOUT_S", 0.05),
+            patch.object(browser, "_pace", AsyncMock()),
+        ):
+            async with manager.context() as ctx:
+                self.assertEqual(
+                    await browser.fetch_page(ctx, "https://x", parse, clear_challenge=AsyncMock(return_value=False)),
+                    "ok",
+                )
+        wedged.close.assert_awaited_once()
+        self.assertNotIn(wedged, manager._pool)
+        self.assertIs(await manager.get_context(), fresh)
+
     async def test_hanging_page_close_is_bounded(self) -> None:
         async def never() -> None:
             await asyncio.Event().wait()
