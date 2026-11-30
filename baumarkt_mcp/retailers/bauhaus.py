@@ -130,7 +130,7 @@ log = logging.getLogger("baumarkt-mcp.bauhaus")
 
 RETAILER = "bauhaus"
 BASE_URL = "https://www.bauhaus.info"
-SEARCH_PATH = "/suche/produkte"
+SEARCH_PATH = "/search"
 
 
 class BauhausParseError(RuntimeError):
@@ -563,7 +563,7 @@ async def search(
     # quote()'s default safe='/') so a query containing a slash (e.g. "1/2
     # zoll") is actually percent-encoded instead of silently producing a
     # malformed query value.
-    search_url = f"{BASE_URL}{SEARCH_PATH}?text={urllib.parse.quote_plus(query)}"
+    search_url = f"{BASE_URL}{SEARCH_PATH}?q={urllib.parse.quote_plus(query)}"
 
     captured: list[Any] = []
 
