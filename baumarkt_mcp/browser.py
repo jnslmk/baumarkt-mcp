@@ -28,9 +28,11 @@ its context out of the pool permanently. Every later request, related or not,
 then hung until FastMCP's own call deadline, and only a container restart
 recovered it. This module avoids both mistakes: waiters block on
 ``self._condition.wait()``, which releases the lock while waiting (so it
-cannot self-deadlock), and ``release_context`` returns the context to the
-pool and wakes waiters *before* it does any page cleanup, so a slow or failed
-cleanup can never leak a context out of the pool.
+cannot self-deadlock), and ``release_context`` frees the pool slot and wakes
+waiters *before* any page cleanup, but only returns the context itself to
+the pool *after* its leftover pages have closed cleanly — so a slow or failed
+cleanup can neither leak the slot nor hand a wedged renderer to the next
+borrower.
 
 Released contexts are kept (not recreated) for reuse: a context that has
 already cleared a wall carries the cookies/tokens that proved it, so reusing
@@ -657,11 +659,15 @@ class BrowserManager:
                     ) from exc
 
     async def release_context(self, context: BrowserContext) -> None:
-        """Return `context` to the pool, then clean up its pages.
+        """Return `context` to the pool after its leftover pages close.
 
         The pool slot is freed and waiters are woken *before* any cleanup
-        runs, so a slow or failed cleanup can never leak the slot out of the
-        pool — see the module docstring for the outage this avoids.
+        runs, so a slow cleanup never blocks a waiter (it creates a fresh
+        context instead) — but the context itself only rejoins `_pool`
+        after its pages have closed cleanly. A page that will not close
+        means a wedged renderer, so the context is closed in the background
+        and never pooled: no borrower can pop it during the close timeout
+        that used to separate pooling from marking it wedged.
         """
         # Bookkeeping happens synchronously, before the first await: a
         # cancellation (the server's per-retailer deadline, or a client
@@ -671,20 +677,26 @@ class BrowserManager:
         if context not in self._in_use:
             return
         self._in_use.discard(context)
-        # Snapshot the pages BEFORE waking waiters: a waiter that pops
-        # this context can open a new page immediately, and the cleanup
-        # below must only close pages that existed at release time.
+        # Snapshot the pages before the first await; the cleanup below must
+        # only close pages that existed at release time.
         pages = list(context.pages)
-        self._pool.append(context)
+        if not pages:
+            # Nothing to clean — pooling synchronously preserves the
+            # cancellation guarantee below (a cancel during the wake-up
+            # still leaves a healthy context pooled).
+            self._pool.append(context)
+            await self._wake_waiters()
+            return
         await self._wake_waiters()
-        # Best-effort cleanup outside the lock: close any pages left open so
-        # the next borrower starts from a blank tab. Cookies are kept
+        # Best-effort cleanup: close any pages left open so the next borrower
+        # of a pooled context starts from a blank tab. Cookies are kept
         # deliberately — see module docstring on reusing cleared-wall state.
-        # A page that will not close marks the context wedged; get_context
-        # then discards it instead of handing it out.
         for page in pages:
             if not await _close_quietly(page, "page"):
-                _WEDGED.add(context)
+                self._close_in_background(context)
+                return
+        self._pool.append(context)
+        await self._wake_waiters()
 
     def _close_in_background(self, context: BrowserContext) -> None:
         """Close a dropped context without making the borrower wait for it."""
