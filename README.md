@@ -217,6 +217,7 @@ server never binding its port.
 | `BM_MAX_RESULTS` | `50` | Hard cap on products per retailer per search |
 | `BM_HEADLESS` | `0` | `1` runs headless — local development only, will not clear the hornbach/bauhaus walls |
 | `BM_CHALLENGE_TIMEOUT_MS` | `25000` | How long to wait for a bot-wall challenge to clear |
+| `BM_RETAILER_TIMEOUT_S` | `150` | Hard ceiling on one retailer call, browser-gate wait included; an overrun is reported in `errors`, and a call stuck past it by 60s turns `/healthz` red so the container gets restarted |
 | `BM_PROXY` | *(none)* | Egress proxy URL for the browser, e.g. `http://10.0.0.5:8888` |
 | `BM_PROXY_USERNAME` / `BM_PROXY_PASSWORD` | *(none)* | Optional proxy auth |
 | `BM_DISPLAY` | `99` | Xvfb display number (entrypoint) |

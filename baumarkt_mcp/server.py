@@ -28,6 +28,7 @@ import asyncio
 import logging
 import math
 import os
+import time
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
@@ -55,8 +56,50 @@ log = logging.getLogger("baumarkt-mcp")
 # ask each retailer for.
 MAX_RESULTS = int(os.getenv("BM_MAX_RESULTS", "50"))
 
+# Hard ceiling on one retailer call, waiting for the browser gate included.
+# A healthy browser search takes 5-25s and the navigation retries top out
+# around two minutes; without this ceiling one wedged renderer held a gate
+# permit forever and every later browser-backed call queued behind it with no
+# error at all (2026-11-30).
+RETAILER_TIMEOUT_S = float(os.getenv("BM_RETAILER_TIMEOUT_S", "150"))
+
+# If a call outlives its own deadline by this much, cancellation itself is
+# stuck and only a restart recovers: /healthz turns unhealthy so the host's
+# docker-autoheal restarts the container instead of it sitting "healthy".
+_WEDGED_GRACE_S = 60.0
+
 _browser: BrowserManager | None = None
 _browser_gate: asyncio.Semaphore | None = None
+_inflight: dict[int, float] = {}
+
+
+class RetailerTimeout(RuntimeError):
+    """One retailer call exceeded ``RETAILER_TIMEOUT_S``."""
+
+
+@asynccontextmanager
+async def _deadline(retailer: str) -> AsyncIterator[None]:
+    """Bound one retailer call and record it for the /healthz wedge check."""
+    token = object()
+    _inflight[id(token)] = time.monotonic()
+    budget = asyncio.timeout(RETAILER_TIMEOUT_S)
+    try:
+        async with budget:
+            yield
+    except TimeoutError as exc:
+        if budget.expired():
+            raise RetailerTimeout(
+                f"{retailer} did not answer within {RETAILER_TIMEOUT_S:.0f}s"
+            ) from exc
+        raise
+    finally:
+        _inflight.pop(id(token), None)
+
+
+def _wedged() -> bool:
+    limit = RETAILER_TIMEOUT_S + _WEDGED_GRACE_S
+    now = time.monotonic()
+    return any(now - started > limit for started in _inflight.values())
 
 
 def _manager() -> BrowserManager:
@@ -101,6 +144,8 @@ def _error_for(retailer: str, exc: BaseException) -> str:
         return f"blocked by a challenge: {exc}"
     if isinstance(exc, PoolExhausted):
         return f"browser pool exhausted: {exc}"
+    if isinstance(exc, RetailerTimeout):
+        return f"timed out: {exc}"
     return str(exc) or exc.__class__.__name__
 
 
@@ -142,12 +187,13 @@ async def _search_one(
 ) -> list[Product]:
     """Search one retailer; browser-backed ones run under the concurrency gate."""
     module = _RETAILERS[retailer]
-    if retailer in _BROWSER_RETAILERS:
-        async with _gate():
-            return await module.search(
-                query, store=store, max_results=max_results, manager=_manager()
-            )
-    return await module.search(query, store=store, max_results=max_results)
+    async with _deadline(retailer):
+        if retailer in _BROWSER_RETAILERS:
+            async with _gate():
+                return await module.search(
+                    query, store=store, max_results=max_results, manager=_manager()
+                )
+        return await module.search(query, store=store, max_results=max_results)
 
 
 def _coerce_int(
@@ -372,13 +418,14 @@ async def get_product(
 
     module = _RETAILERS[retailer]
     try:
-        if retailer in _BROWSER_RETAILERS:
-            async with _gate():
-                product = await module.get_product(
-                    product_id, store=store, manager=_manager()
-                )
-        else:
-            product = await module.get_product(product_id, store=store)
+        async with _deadline(retailer):
+            if retailer in _BROWSER_RETAILERS:
+                async with _gate():
+                    product = await module.get_product(
+                        product_id, store=store, manager=_manager()
+                    )
+            else:
+                product = await module.get_product(product_id, store=store)
     except Exception as exc:  # noqa: BLE001 - per-retailer degradation is the contract
         log.warning("retailer %s get_product failed: %s", retailer, exc)
         return {
@@ -446,10 +493,14 @@ async def healthz(_: Request) -> JSONResponse:
     Deliberately touches neither the browser context pool nor any retailer:
     it must not borrow a context (that would queue behind BM_MAX_CONCURRENT
     and flap under load) — ``ready`` is a plain attribute check, green even
-    while every pool slot is busy.
+    while every pool slot is busy. It turns red only when a retailer call has
+    outlived its own deadline by ``_WEDGED_GRACE_S``, i.e. cancellation is
+    stuck and nothing short of a restart will free the browser gate.
     """
     if _browser is None or not _browser.ready:
         return JSONResponse({"status": "starting"}, status_code=503)
+    if _wedged():
+        return JSONResponse({"status": "wedged"}, status_code=503)
     return JSONResponse({"status": "ok"})
 
 

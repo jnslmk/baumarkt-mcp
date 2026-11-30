@@ -105,6 +105,21 @@ PROXY_PASSWORD = os.getenv("BM_PROXY_PASSWORD") or None
 # How long a caller waits for a pooled context to free up before giving up.
 _POOL_WAIT_TIMEOUT_S = 120
 
+# Ceiling on closing one page or context. A renderer whose main thread is
+# wedged never answers CDP, and an unbounded ``page.close()`` in a cleanup path
+# then holds its caller — and through it a pool slot and the server's browser
+# gate — forever. That is how the deployed 0.1.3 stopped serving every
+# browser-backed retailer on 2026-11-30 until a restart.
+_CLEANUP_TIMEOUT_S = 10.0
+
+
+async def _close_quietly(closable: Page | BrowserContext, what: str) -> None:
+    """Close a page or context, giving up after ``_CLEANUP_TIMEOUT_S``."""
+    try:
+        await asyncio.wait_for(closable.close(), timeout=_CLEANUP_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001 - cleanup must never raise
+        log.warning("closing %s failed or timed out: %r", what, exc)
+
 # --------------------------------------------------------------------------- #
 # pacing + backoff — applied at the navigation boundary (see fetch_page)
 # --------------------------------------------------------------------------- #
@@ -468,7 +483,7 @@ async def fetch_page(
             await clear_challenge(page)
         return await parse(page, response)
     finally:
-        await page.close()
+        await _close_quietly(page, "page")
 
 
 # --------------------------------------------------------------------------- #
@@ -640,17 +655,35 @@ class BrowserManager:
         # Best-effort cleanup outside the lock: close any pages left open so
         # the next borrower starts from a blank tab. Cookies are kept
         # deliberately — see module docstring on reusing cleared-wall state.
-        try:
-            for page in pages:
-                await page.close()
-        except BaseException:  # noqa: BLE001 - cleanup must never raise
-            pass
+        for page in pages:
+            await _close_quietly(page, "page")
 
     @asynccontextmanager
     async def context(self) -> AsyncIterator[BrowserContext]:
         """Borrow a pooled context for the duration of the `async with` block."""
         ctx = await self.get_context()
+        poisoned = False
         try:
             yield ctx
+        except (asyncio.CancelledError, PlaywrightTimeoutError):
+            # A cancelled (deadline) or timed-out borrower may have left a
+            # wedged renderer behind; returning that context to the pool would
+            # hand the hang to the next caller. Drop it — the pool recreates
+            # contexts lazily, at the cost of that context's cleared-wall
+            # cookies.
+            poisoned = True
+            raise
         finally:
-            await self.release_context(ctx)
+            if poisoned:
+                await self.discard_context(ctx)
+            else:
+                await self.release_context(ctx)
+
+    async def discard_context(self, context: BrowserContext) -> None:
+        """Remove `context` from the pool for good and close it (bounded)."""
+        async with self._condition:
+            self._in_use.discard(context)
+            if context in self._pool:
+                self._pool.remove(context)
+            self._condition.notify_all()
+        await _close_quietly(context, "context")

@@ -1,0 +1,87 @@
+"""Regression tests for the 2026-11-30 wedge: one hung renderer must not hold
+the browser gate, a pool slot or a cleanup path forever."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from baumarkt_mcp import browser, server
+
+
+class _HangingRetailer:
+    async def search(self, *_a, **_kw):
+        await asyncio.Event().wait()
+
+
+class DeadlineTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        server._browser_gate = asyncio.Semaphore(1)
+        server._browser = MagicMock(ready=True)
+
+    async def asyncTearDown(self) -> None:
+        server._browser_gate = None
+        server._browser = None
+        server._inflight.clear()
+
+    async def test_hung_browser_search_times_out_and_frees_the_gate(self) -> None:
+        with (
+            patch.object(server, "RETAILER_TIMEOUT_S", 0.05),
+            patch.dict(server._RETAILERS, {"globus": _HangingRetailer()}),
+        ):
+            with self.assertRaises(server.RetailerTimeout):
+                await server._search_one("globus", "x", None, 5)
+        self.assertFalse(server._browser_gate.locked())
+        self.assertEqual(server._inflight, {})
+
+    async def test_fan_out_reports_the_timeout_as_a_retailer_error(self) -> None:
+        with (
+            patch.object(server, "RETAILER_TIMEOUT_S", 0.05),
+            patch.dict(server._RETAILERS, {"globus": _HangingRetailer()}),
+        ):
+            outcome = await server._degrade(
+                "globus", server._search_one("globus", "x", None, 5)
+            )
+        self.assertIn("timed out", outcome["error"])
+
+    async def test_healthz_turns_red_only_when_a_call_outlives_its_deadline(self) -> None:
+        self.assertEqual((await server.healthz(None)).status_code, 200)
+        server._inflight[1] = -1e9
+        response = await server.healthz(None)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(json.loads(response.body)["status"], "wedged")
+
+
+class PoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_borrower_discards_its_context(self) -> None:
+        manager = browser.BrowserManager(max_concurrent=1)
+        manager._browser = MagicMock()
+        ctx = MagicMock(pages=[], close=AsyncMock())
+        manager._new_context = AsyncMock(return_value=ctx)
+
+        async def borrow() -> None:
+            async with manager.context():
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(borrow())
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertNotIn(ctx, manager._pool)
+        self.assertNotIn(ctx, manager._in_use)
+        ctx.close.assert_awaited_once()
+
+    async def test_hanging_page_close_is_bounded(self) -> None:
+        async def never() -> None:
+            await asyncio.Event().wait()
+
+        page = MagicMock(close=never)
+        with patch.object(browser, "_CLEANUP_TIMEOUT_S", 0.05):
+            await asyncio.wait_for(browser._close_quietly(page, "page"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
