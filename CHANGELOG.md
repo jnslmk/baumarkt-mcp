@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.6](https://github.com/jnslmk/baumarkt-mcp/compare/v0.1.5...v0.1.6) (2026-11-30)
+
+
+### Bug Fixes
+
+* **browser:** never pool a context before its leftover pages close ([f4227d9](https://github.com/jnslmk/baumarkt-mcp/commit/f4227d91e3ce7c5619c50845124f47f5dfbc6088))
+* **browser:** never pool a context before its leftover pages close ([3feb1c2](https://github.com/jnslmk/baumarkt-mcp/commit/3feb1c2f9b7f0367029f96642b5876f33bb2ba9a))
+
 ## [0.1.5](https://github.com/jnslmk/baumarkt-mcp/compare/v0.1.4...v0.1.5) (2026-11-30)
 
 
