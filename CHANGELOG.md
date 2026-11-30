@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.4](https://github.com/jnslmk/baumarkt-mcp/compare/v0.1.3...v0.1.4) (2026-11-30)
+
+
+### Bug Fixes
+
+* **bauhaus:** use the new /search?q= results route ([2cca981](https://github.com/jnslmk/baumarkt-mcp/commit/2cca98135ff297067ecf7a240980cdb383649cb3))
+* **browser:** bound every retailer call so a hung renderer cannot wedge the server ([44181c0](https://github.com/jnslmk/baumarkt-mcp/commit/44181c0a2808699291fa3fc10ada8dea7edbaa48))
+
 ## [0.1.3](https://github.com/jnslmk/baumarkt-mcp/compare/v0.1.2...v0.1.3) (2026-09-20)
 
 
