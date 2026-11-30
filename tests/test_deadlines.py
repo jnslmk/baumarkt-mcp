@@ -129,6 +129,28 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(browser, "_CLEANUP_TIMEOUT_S", 0.05):
             await asyncio.wait_for(browser._close_quietly(page, "page"), 1)
 
+    async def test_release_with_hanging_page_close_never_pools(self) -> None:
+        async def never() -> None:
+            await asyncio.Event().wait()
+
+        manager = browser.BrowserManager(max_concurrent=1)
+        manager._browser = MagicMock()
+        page = MagicMock(close=never)
+        wedged = MagicMock(pages=[page], close=AsyncMock())
+        fresh = MagicMock(pages=[], close=AsyncMock())
+        manager._new_context = AsyncMock(side_effect=[wedged, fresh])
+
+        borrowed = await manager.get_context()
+        self.assertIs(borrowed, wedged)
+        with patch.object(browser, "_CLEANUP_TIMEOUT_S", 0.2):
+            release = asyncio.create_task(manager.release_context(borrowed))
+            # The slot is freed before cleanup, so a waiter does not block —
+            # but it must get a fresh context, never the wedged one mid-close.
+            other = await manager.get_context()
+            self.assertIs(other, fresh)
+            await release
+        self.assertNotIn(wedged, manager._pool)
+
 
 if __name__ == "__main__":
     unittest.main()
