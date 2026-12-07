@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.7](https://github.com/jnslmk/baumarkt-mcp/compare/v0.1.6...v0.1.7) (2026-12-07)
+
+
+### Bug Fixes
+
+* **server:** bound fan-outs to 90s and add per-retailer circuit breaker ([aa229c0](https://github.com/jnslmk/baumarkt-mcp/commit/aa229c0ec4989ad2314aeb0b76958f8cb62e089f))
+* **server:** bound fan-outs to 90s and add per-retailer circuit breaker ([9359bc6](https://github.com/jnslmk/baumarkt-mcp/commit/9359bc6869fc8a989ada104ea282f09ce42dd0dc))
+
 ## [0.1.6](https://github.com/jnslmk/baumarkt-mcp/compare/v0.1.5...v0.1.6) (2026-11-30)
 
 
