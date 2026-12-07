@@ -29,7 +29,7 @@ import logging
 import math
 import os
 import time
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
@@ -63,6 +63,19 @@ MAX_RESULTS = int(os.getenv("BM_MAX_RESULTS", "50"))
 # error at all (2026-11-30).
 RETAILER_TIMEOUT_S = float(os.getenv("BM_RETAILER_TIMEOUT_S", "150"))
 
+# Hard ceiling on a multi-retailer fan-out (`search_products(..., retailer="all")`
+# and `compare_price`). Bounded strictly below the 120s MCP client/referee POST
+# deadline so two slow browser-backed retailers cannot push a fan-out past 120s
+# and starve fast retailers like obi.
+FANOUT_TIMEOUT_S = float(os.getenv("BM_FANOUT_TIMEOUT_S", "90"))
+
+# Per-retailer circuit breaker: consecutive runtime failures open the circuit
+# for `CIRCUIT_COOLDOWN_S` so repeated calls degrade immediately instead of
+# burning browser slots and timeouts on a broken/blocked retailer. Set
+# `BM_CIRCUIT_FAILURES=0` to disable.
+CIRCUIT_FAILURES = int(os.getenv("BM_CIRCUIT_FAILURES", "3"))
+CIRCUIT_COOLDOWN_S = float(os.getenv("BM_CIRCUIT_COOLDOWN_S", "900"))
+
 # If a call outlives its own deadline by this much, cancellation itself is
 # stuck and only a restart recovers: /healthz turns unhealthy so the host's
 # docker-autoheal restarts the container instead of it sitting "healthy".
@@ -75,6 +88,67 @@ _inflight: dict[int, float] = {}
 
 class RetailerTimeout(RuntimeError):
     """One retailer call exceeded ``RETAILER_TIMEOUT_S``."""
+
+
+class CircuitOpenError(RuntimeError):
+    """One retailer's circuit breaker is open after repeated failures."""
+
+    def __init__(self, retailer: str, remaining_s: float, failures: int) -> None:
+        self.retailer = retailer
+        self.remaining_s = remaining_s
+        self.failures = failures
+        super().__init__(
+            f"{retailer} circuit open after {failures} consecutive failures; "
+            f"retry in {max(1, math.ceil(remaining_s))}s"
+        )
+
+
+class _RetailerCircuit:
+    """In-memory per-retailer circuit breaker with single half-open probe."""
+
+    def __init__(self) -> None:
+        self._failures: dict[str, int] = {}
+        self._open_until: dict[str, float] = {}
+        self._half_open_inflight: set[str] = set()
+
+    def check_open(self, retailer: str) -> None:
+        if CIRCUIT_FAILURES <= 0:
+            return
+        until = self._open_until.get(retailer, 0.0)
+        if until <= 0.0:
+            return
+        remaining = until - time.monotonic()
+        if remaining > 0.0:
+            raise CircuitOpenError(retailer, remaining, self._failures.get(retailer, 0))
+        if retailer in self._half_open_inflight:
+            raise CircuitOpenError(retailer, 1.0, self._failures.get(retailer, 0))
+
+    def acquire_probe(self, retailer: str) -> None:
+        self.check_open(retailer)
+        if CIRCUIT_FAILURES > 0 and retailer in self._open_until:
+            self._half_open_inflight.add(retailer)
+
+    def record_success(self, retailer: str) -> None:
+        self._failures.pop(retailer, None)
+        self._open_until.pop(retailer, None)
+        self._half_open_inflight.discard(retailer)
+
+    def record_failure(self, retailer: str) -> None:
+        self._half_open_inflight.discard(retailer)
+        if CIRCUIT_FAILURES <= 0:
+            return
+        count = self._failures.get(retailer, 0) + 1
+        self._failures[retailer] = count
+        if retailer in self._open_until or count >= CIRCUIT_FAILURES:
+            self._open_until[retailer] = time.monotonic() + CIRCUIT_COOLDOWN_S
+
+    def reset(self) -> None:
+        self._failures.clear()
+        self._open_until.clear()
+        self._half_open_inflight.clear()
+
+
+_circuit = _RetailerCircuit()
 
 
 @asynccontextmanager
@@ -146,6 +220,8 @@ def _error_for(retailer: str, exc: BaseException) -> str:
         return f"browser pool exhausted: {exc}"
     if isinstance(exc, RetailerTimeout):
         return f"timed out: {exc}"
+    if isinstance(exc, CircuitOpenError):
+        return str(exc)
     return str(exc) or exc.__class__.__name__
 
 
@@ -169,17 +245,58 @@ async def _degrade(retailer: str, call: Coroutine[Any, Any, Any]) -> dict[str, A
 
 async def _collect(
     calls: list[tuple[str, Coroutine[Any, Any, Any]]],
+    *,
+    timeout_s: float | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Fan out, then split the outcomes into flat results and per-retailer errors."""
-    outcomes = await asyncio.gather(*(_degrade(r, c) for r, c in calls))
+    """Fan out with an optional batch deadline, splitting results and errors."""
+    tasks = {
+        retailer: asyncio.create_task(_degrade(retailer, call))
+        for retailer, call in calls
+    }
+    if not tasks:
+        return [], []
+    done, pending = await asyncio.wait(tasks.values(), timeout=timeout_s)
+    if pending:
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
-    for outcome in outcomes:
-        if outcome["error"] is not None:
-            errors.append({"retailer": outcome["retailer"], "error": outcome["error"]})
+    for retailer, task in tasks.items():
+        if task in done and not task.cancelled():
+            outcome = task.result()
+            if outcome["error"] is not None:
+                errors.append(
+                    {"retailer": outcome["retailer"], "error": outcome["error"]}
+                )
+            else:
+                results.extend(outcome["products"])
         else:
-            results.extend(outcome["products"])
+            msg = (
+                f"timed out: fan-out budget exceeded ({timeout_s:.0f}s)"
+                if timeout_s is not None
+                else "cancelled"
+            )
+            errors.append({"retailer": retailer, "error": msg})
     return results, errors
+
+
+async def _run_with_circuit(
+    retailer: str, op: Callable[[], Coroutine[Any, Any, Any]]
+) -> Any:
+    """Guard one retailer invocation behind the per-retailer circuit breaker."""
+    _circuit.acquire_probe(retailer)
+    try:
+        result = await op()
+    except asyncio.CancelledError:
+        _circuit.record_failure(retailer)
+        raise
+    except Exception:
+        _circuit.record_failure(retailer)
+        raise
+    _circuit.record_success(retailer)
+    return result
 
 
 async def _search_one(
@@ -187,13 +304,20 @@ async def _search_one(
 ) -> list[Product]:
     """Search one retailer; browser-backed ones run under the concurrency gate."""
     module = _RETAILERS[retailer]
+    _circuit.check_open(retailer)
     async with _deadline(retailer):
         if retailer in _BROWSER_RETAILERS:
             async with _gate():
-                return await module.search(
-                    query, store=store, max_results=max_results, manager=_manager()
+                return await _run_with_circuit(
+                    retailer,
+                    lambda: module.search(
+                        query, store=store, max_results=max_results, manager=_manager()
+                    ),
                 )
-        return await module.search(query, store=store, max_results=max_results)
+        return await _run_with_circuit(
+            retailer,
+            lambda: module.search(query, store=store, max_results=max_results),
+        )
 
 
 def _coerce_int(
@@ -368,8 +492,10 @@ async def search_products(
     max_results = _resolve_max_results(max_results, limit)
 
     targets = list(_RETAILERS) if retailer == "all" else [retailer]
+    batch_timeout = FANOUT_TIMEOUT_S if len(targets) > 1 else None
     results, errors = await _collect(
-        [(_t, _search_one(_t, query, store, max_results)) for _t in targets]
+        [(_t, _search_one(_t, query, store, max_results)) for _t in targets],
+        timeout_s=batch_timeout,
     )
     if max_price is not None:
         results = [r for r in results if r["price"] is None or r["price"] <= max_price]
@@ -418,14 +544,21 @@ async def get_product(
 
     module = _RETAILERS[retailer]
     try:
+        _circuit.check_open(retailer)
         async with _deadline(retailer):
             if retailer in _BROWSER_RETAILERS:
                 async with _gate():
-                    product = await module.get_product(
-                        product_id, store=store, manager=_manager()
+                    product = await _run_with_circuit(
+                        retailer,
+                        lambda: module.get_product(
+                            product_id, store=store, manager=_manager()
+                        ),
                     )
             else:
-                product = await module.get_product(product_id, store=store)
+                product = await _run_with_circuit(
+                    retailer,
+                    lambda: module.get_product(product_id, store=store),
+                )
     except Exception as exc:  # noqa: BLE001 - per-retailer degradation is the contract
         log.warning("retailer %s get_product failed: %s", retailer, exc)
         return {
@@ -469,7 +602,8 @@ async def compare_price(
     max_results = _resolve_max_results(max_results, limit)
 
     results, errors = await _collect(
-        [(r, _search_one(r, query, store, max_results)) for r in _RETAILERS]
+        [(r, _search_one(r, query, store, max_results)) for r in _RETAILERS],
+        timeout_s=FANOUT_TIMEOUT_S,
     )
     results.sort(
         key=lambda r: (

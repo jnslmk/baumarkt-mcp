@@ -218,6 +218,9 @@ server never binding its port.
 | `BM_HEADLESS` | `0` | `1` runs headless — local development only, will not clear the hornbach/bauhaus walls |
 | `BM_CHALLENGE_TIMEOUT_MS` | `25000` | How long to wait for a bot-wall challenge to clear |
 | `BM_RETAILER_TIMEOUT_S` | `150` | Hard ceiling on one retailer call, browser-gate wait included; an overrun is reported in `errors`, and a call stuck past it by 60s turns `/healthz` red so the container gets restarted |
+| `BM_FANOUT_TIMEOUT_S` | `90` | Hard ceiling on multi-retailer fan-outs (`search_products` with `retailer="all"` and `compare_price`) so slow browser retailers cannot starve fast ones past a 120s client deadline |
+| `BM_CIRCUIT_FAILURES` | `3` | Consecutive retailer failures before opening that retailer's circuit breaker (`0` disables) |
+| `BM_CIRCUIT_COOLDOWN_S` | `900` | Seconds a tripped retailer circuit stays open before allowing one half-open probe |
 | `BM_PROXY` | *(none)* | Egress proxy URL for the browser, e.g. `http://10.0.0.5:8888` |
 | `BM_PROXY_USERNAME` / `BM_PROXY_PASSWORD` | *(none)* | Optional proxy auth |
 | `BM_DISPLAY` | `99` | Xvfb display number (entrypoint) |

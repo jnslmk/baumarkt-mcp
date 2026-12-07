@@ -25,6 +25,7 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
         server._browser_gate = None
         server._browser = None
         server._inflight.clear()
+        server._circuit.reset()
 
     async def test_hung_browser_search_times_out_and_frees_the_gate(self) -> None:
         with (
@@ -45,6 +46,83 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
                 "globus", server._search_one("globus", "x", None, 5)
             )
         self.assertIn("timed out", outcome["error"])
+
+    async def test_fan_out_budget_cancels_slow_retailer_and_keeps_fast_results(self) -> None:
+        class _FastRetailer:
+            async def search(self, *_a, **_kw):
+                return [
+                    server.Product(
+                        retailer="obi",
+                        id="1",
+                        name="Schrauben",
+                        brand=None,
+                        gtin=None,
+                        price=4.99,
+                        currency="EUR",
+                        availability="in_stock",
+                        url="https://www.obi.de/p/1",
+                        image=None,
+                        store_pickup=None,
+                    )
+                ]
+
+        with (
+            patch.object(server, "FANOUT_TIMEOUT_S", 0.05),
+            patch.object(server, "RETAILER_TIMEOUT_S", 5.0),
+            patch.dict(
+                server._RETAILERS,
+                {"obi": _FastRetailer(), "globus": _HangingRetailer()},
+            ),
+        ):
+            results, errors = await server._collect(
+                [
+                    ("obi", server._search_one("obi", "x", None, 5)),
+                    ("globus", server._search_one("globus", "x", None, 5)),
+                ],
+                timeout_s=server.FANOUT_TIMEOUT_S,
+            )
+        self.assertEqual([r["retailer"] for r in results], ["obi"])
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["retailer"], "globus")
+        self.assertIn("fan-out budget exceeded", errors[0]["error"])
+        self.assertFalse(server._browser_gate.locked())
+        self.assertEqual(server._inflight, {})
+
+    async def test_circuit_breaker_opens_fails_fast_and_recovers(self) -> None:
+        calls = 0
+
+        class _FlakyRetailer:
+            fail = True
+
+            async def search(self, *_a, **_kw):
+                nonlocal calls
+                calls += 1
+                if self.fail:
+                    raise RuntimeError("boom")
+                return []
+
+        flaky = _FlakyRetailer()
+        with (
+            patch.object(server, "CIRCUIT_FAILURES", 2),
+            patch.object(server, "CIRCUIT_COOLDOWN_S", 0.05),
+            patch.dict(server._RETAILERS, {"obi": flaky}),
+        ):
+            for _ in range(2):
+                out = await server._degrade("obi", server._search_one("obi", "x", None, 5))
+                self.assertIn("boom", out["error"])
+            self.assertEqual(calls, 2)
+
+            # While open, the adapter is not invoked at all.
+            fast_fail = await server._degrade("obi", server._search_one("obi", "x", None, 5))
+            self.assertIn("circuit open", fast_fail["error"])
+            self.assertEqual(calls, 2)
+
+            # After cooldown, one half-open probe succeeds and closes the circuit.
+            await asyncio.sleep(0.06)
+            flaky.fail = False
+            ok = await server._degrade("obi", server._search_one("obi", "x", None, 5))
+            self.assertIsNone(ok["error"])
+            self.assertEqual(calls, 3)
 
     async def test_healthz_turns_red_only_when_a_call_outlives_its_deadline(self) -> None:
         self.assertEqual((await server.healthz(None)).status_code, 200)
